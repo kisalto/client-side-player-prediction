@@ -1,0 +1,622 @@
+diff --git a/src/Makefile.am b/src/Makefile.am
+index 41748eb..4b8d254 100644
+--- a/src/Makefile.am
++++ b/src/Makefile.am
+@@ -1030,6 +1030,8 @@ SRC = ${BASE_SRC} \
+ 	      particle/animationparticle.h \
+ 	      being/being.cpp \
+ 	      being/being.h \
++	      ml/beingactionpredictor.cpp \
++	      ml/beingactionpredictor.h \
+ 	      enums/being/beingaction.h \
+ 	      being/beingcacheentry.h \
+ 	      enums/being/beingdirection.h \
+diff --git a/src/being/being.cpp b/src/being/being.cpp
+index b6c4057..c90a7a1 100644
+--- a/src/being/being.cpp
++++ b/src/being/being.cpp
+@@ -23,6 +23,8 @@
+ 
+ #include "being/being.h"
+ 
++#include "ml/beingactionpredictor.h"
++
+ #include "actormanager.h"
+ #include "beingequipbackend.h"
+ #include "configuration.h"
+@@ -543,6 +545,8 @@ void Being::setPixelPositionF(const Vector &restrict pos) restrict2
+ void Being::setDestination(const int dstX,
+                            const int dstY) restrict2
+ {
++    BeingActionPredictor::instance().onBeingMove(this);
++
+     if (mMap == nullptr)
+         return;
+ 
+@@ -676,6 +680,8 @@ void Being::takeDamage(Being *restrict const attacker,
+     if (userPalette == nullptr || attacker == nullptr)
+         return;
+ 
++    BeingActionPredictor::instance().onBeingHurt(this, amount);
++
+     BLOCK_START("Being::takeDamage1")
+ 
+     Font *font = nullptr;
+@@ -994,6 +1000,7 @@ void Being::handleAttack(Being *restrict const victim,
+ 
+     if (this != localPlayer)
+         setAction(BeingAction::ATTACK, attackId);
++    BeingActionPredictor::instance().onBeingAttack(this);
+ 
+     mLastAttackX = victim->mX;
+     mLastAttackY = victim->mY;
+@@ -1860,6 +1867,22 @@ void Being::nextTile() restrict2
+ void Being::logic() restrict2
+ {
+     BLOCK_START("Being::logic")
++
++    // Fase 8: pista visual antecipada (telegraph) quando o modelo preve
++    // ataque iminente de uma being REMOTA. So cosmetico -- nao altera
++    // estado de jogo. TELEGRAPH_EFFECT_ID e um placeholder: precisa existir
++    // uma entrada com esse id no arquivo de efeitos do cliente (dados, nao
++    // codigo -- fica no pacote de dados do ManaVerse, nao neste repo).
++    // Enquanto esse id nao existir nos dados, EffectManager::trigger()
++    // simplesmente retorna false e nao faz nada (confirmado lendo
++    // effectmanager.cpp) -- e seguro deixar assim ate o efeito ser criado.
++    constexpr int TELEGRAPH_EFFECT_ID = 9001;
++    if (this != localPlayer && effectManager != nullptr &&
++        BeingActionPredictor::instance().checkAndConsumeTelegraph(this))
++    {
++        effectManager->trigger(TELEGRAPH_EFFECT_ID, this, 0);
++    }
++
+     if (A_UNLIKELY(mSpeechTime != 0))
+     {
+         mSpeechTime--;
+diff --git a/src/ml/beingactionpredictor.cpp b/src/ml/beingactionpredictor.cpp
+new file mode 100644
+index 0000000..b693c8a
+--- /dev/null
++++ b/src/ml/beingactionpredictor.cpp
+@@ -0,0 +1,375 @@
++// beingactionpredictor.cpp
++// ---------------------------------------------------------------------------
++// Ver beingactionpredictor.h para o design geral e o aviso honesto sobre
++// nao ter sido compilado contra o build de verdade do ManaVerse.
++//
++// FORMATO DE ENTRADA DO model.onnx (confirmado inspecionando o arquivo
++// real gerado por export_onnx.py -- nao adivinhado):
++//   input:  1 tensor float32, shape [N, 9], nesta ordem exata:
++//     x, y, velocity_x, velocity_y, speed, time_since_last_action,
++//     time_since_last_hurt, last_damage_taken, prev_action_was_attack
++//     (hp/max_hp/hp_ratio/dead sairam: o cliente nao recebe o HP de
++//     jogadores remotos)
++//   output usado: "probabilities", shape [N, 2], float --
++//     coluna 0 = P(attack), coluna 1 = P(move) (ordem alfabetica das
++//     classes do sklearn -- classes_ = ['attack', 'move']). O output
++//     "label" (string) existe mas nao e usado aqui de proposito -- pedir
++//     so "probabilities" evita lidar com string tensor no ONNX Runtime
++//     C++ (mais uma fonte de erro que dava pra cortar).
++//
++// Se o nome dos outputs mudar numa reexportacao futura, rode o mesmo
++// scriptzinho de inspecao usado pra confirmar isto (ver o comentario no
++// export_onnx.py) antes de mexer aqui.
++
++#include "beingactionpredictor.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++#include <onnxruntime_cxx_api.h>
++
++#include "being/being.h"
++
++namespace
++{
++    constexpr int NUM_FEATURES = 9;
++    constexpr double MAX_SPEED = 500.0;  // mesmo teto de seguranca do build_dataset.py (Fase 4)
++    constexpr double MIN_DT_S = 0.05;    // mesmo piso de dt do build_dataset.py
++    constexpr double NO_HISTORY_SENTINEL = -1.0;
++    // roda inferencia ONNX no maximo a cada INFERENCE_THROTTLE_S por being
++    // (200ms) -- o resto das chamadas devolve o valor cacheado. Evita
++    // rodar o modelo toda frame pra toda being visivel.
++    constexpr double INFERENCE_THROTTLE_S = 0.2;
++
++    // relogio de parede (epoch, s) so pro log de avaliacao -- as features
++    // continuam no steady_clock (nowSeconds), que nao pula com ajuste de hora
++    double wallSeconds()
++    {
++        using namespace std::chrono;
++        return duration<double>(system_clock::now().time_since_epoch()).count();
++    }
++
++    // TCC_PREDICTOR_THRESHOLD sobrescreve o limiar sem recompilar -- o valor
++    // calibrado sai de train_model.py (metrics.json -> attack_logo.limiar_cliente).
++    // <= 0 = nao definido.
++    float envThreshold()
++    {
++        static const float v = []
++        {
++            const char *s = std::getenv("TCC_PREDICTOR_THRESHOLD");
++            return s != nullptr ? std::strtof(s, nullptr) : -1.0F;
++        }();
++        return v;
++    }
++}  // namespace
++
++struct BeingActionPredictor::Impl
++{
++    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "BeingActionPredictor"};
++    std::unique_ptr<Ort::Session> session;
++    Ort::MemoryInfo memoryInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
++    std::FILE *log = nullptr;  // TCC_PREDICTOR_LOG (ver logRow)
++
++    ~Impl()
++    {
++        if (log != nullptr)
++            std::fclose(log);
++    }
++};
++
++BeingActionPredictor &BeingActionPredictor::instance()
++{
++    static BeingActionPredictor inst;
++    return inst;
++}
++
++BeingActionPredictor::BeingActionPredictor() :
++    mImpl(std::make_unique<Impl>())
++{
++}
++
++BeingActionPredictor::~BeingActionPredictor() = default;
++
++double BeingActionPredictor::nowSeconds()
++{
++    using namespace std::chrono;
++    return duration<double>(steady_clock::now().time_since_epoch()).count();
++}
++
++void BeingActionPredictor::init(const std::string &modelPath)
++{
++    try
++    {
++        Ort::SessionOptions options;
++        options.SetIntraOpNumThreads(1);  // modelo pequeno, nao vale gastar mais threads nisso
++        mImpl->session = std::make_unique<Ort::Session>(mImpl->env, modelPath.c_str(), options);
++        mReady = true;
++        std::fprintf(stderr, "[predictor] modelo carregado: %s\n", modelPath.c_str());
++        if (envThreshold() > 0.0F)
++            std::fprintf(stderr, "[predictor] limiar do telegraph = %.3f (TCC_PREDICTOR_THRESHOLD)\n",
++                         static_cast<double>(envThreshold()));
++
++        const char *logPath = std::getenv("TCC_PREDICTOR_LOG");
++        if (logPath != nullptr && mImpl->log == nullptr)
++        {
++            // "a": varias execucoes do cliente vao pro mesmo arquivo; o
++            // cabecalho so entra se o arquivo estiver vazio
++            mImpl->log = std::fopen(logPath, "a");
++            if (mImpl->log == nullptr)
++            {
++                std::fprintf(stderr, "[predictor] nao consegui abrir TCC_PREDICTOR_LOG=%s -- sem log\n", logPath);
++            }
++            else
++            {
++                std::setvbuf(mImpl->log, nullptr, _IOLBF, 0);  // linha a linha: nada se perde se o cliente fechar
++                std::fseek(mImpl->log, 0, SEEK_END);  // posicao inicial em modo "a" depende da libc
++                if (std::ftell(mImpl->log) == 0)
++                {
++                    std::fputs("wall_time,event,being_id,name,p_attack,threshold,x,y,velocity_x,velocity_y,"
++                               "speed,time_since_last_action,time_since_last_hurt,last_damage_taken,"
++                               "prev_action_was_attack\n", mImpl->log);
++                }
++                std::fprintf(stderr, "[predictor] log de avaliacao: %s\n", logPath);
++                logRow("init", nullptr, -1.0F, envThreshold(), nullptr);
++            }
++        }
++    }
++    catch (const Ort::Exception &e)
++    {
++        // nunca deixa a falha de carregar o modelo derrubar o cliente --
++        // so fica desligado (getAttackProbability sempre retorna 0).
++        mReady = false;
++        std::fprintf(stderr, "[predictor] modelo NAO carregado (%s): %s -- predictor desligado\n",
++                     modelPath.c_str(), e.what());
++    }
++}
++
++// So preve ACOES DE JOGADORES -- e o que o modelo foi treinado pra prever.
++// NPCs e monstros nao tem esse padrao de comportamento (achado no teste:
++// o telegraph disparava ao chegar perto de NPCs). TCC_PREDICTOR_ALL=1
++// libera todos os tipos de being, so pra depuracao.
++static bool isEligible(const Being *being)
++{
++    static const bool all = std::getenv("TCC_PREDICTOR_ALL") != nullptr;
++    return all || (being != nullptr && being->getType() == ActorType::Player);
++}
++
++void BeingActionPredictor::logRow(const char *event, const Being *being, const float p,
++                                  const float threshold, const float *features)
++{
++    if (mImpl->log == nullptr)
++        return;
++    std::FILE *f = mImpl->log;
++    std::fprintf(f, "%.3f,%s,", wallSeconds(), event);
++    if (being != nullptr)
++    {
++        // nome entre aspas (pode ter virgula/espaco); aspas internas dobradas, como no CSV padrao
++        std::fprintf(f, "%d,\"", static_cast<int>(being->getId()));
++        for (const char ch : being->getName())
++        {
++            if (ch == '"')
++                std::fputc('"', f);
++            std::fputc(ch, f);
++        }
++        std::fputs("\",", f);
++    }
++    else
++    {
++        std::fputs(",,", f);
++    }
++    if (p >= 0.0F)
++        std::fprintf(f, "%.5f", static_cast<double>(p));
++    std::fputc(',', f);
++    if (threshold > 0.0F)
++        std::fprintf(f, "%.4f", static_cast<double>(threshold));
++    for (int i = 0; i < NUM_FEATURES; ++i)
++    {
++        std::fputc(',', f);
++        if (features != nullptr && !std::isnan(features[i]))
++            std::fprintf(f, "%.6g", static_cast<double>(features[i]));
++    }
++    std::fputc('\n', f);
++}
++
++// linha "move"/"attack"/"hurt": so posicao (e o dano, no hurt) -- o resto das
++// features nao se aplica a um evento observado
++static std::array<float, NUM_FEATURES> observedRow(const Being *being, const float damage)
++{
++    std::array<float, NUM_FEATURES> r;
++    r.fill(NAN);
++    r[0] = static_cast<float>(being->getTileX());
++    r[1] = static_cast<float>(being->getTileY());
++    r[7] = damage;
++    return r;
++}
++
++BeingActionPredictor::History &BeingActionPredictor::historyFor(const Being *being)
++{
++    return mHistory[static_cast<int>(being->getId())];
++}
++
++void BeingActionPredictor::forget(const Being *being)
++{
++    mHistory.erase(static_cast<int>(being->getId()));
++}
++
++void BeingActionPredictor::onBeingMove(const Being *being)
++{
++    if (!isEligible(being))
++        return;
++    History &h = historyFor(being);
++    h.lastActionTime = nowSeconds();
++    h.prevAttack = false;
++    h.hasHistory = true;
++    logRow("move", being, -1.0F, -1.0F, observedRow(being, NAN).data());
++}
++
++void BeingActionPredictor::onBeingAttack(const Being *being)
++{
++    if (!isEligible(being))
++        return;
++    History &h = historyFor(being);
++    h.lastActionTime = nowSeconds();
++    h.prevAttack = true;
++    h.hasHistory = true;
++    logRow("attack", being, -1.0F, -1.0F, observedRow(being, NAN).data());
++}
++
++void BeingActionPredictor::onBeingHurt(const Being *being, int damage)
++{
++    if (!isEligible(being))
++        return;
++    History &h = historyFor(being);
++    h.lastHurtTime = nowSeconds();
++    h.lastDamage = damage;
++    logRow("hurt", being, -1.0F, -1.0F, observedRow(being, static_cast<float>(damage)).data());
++}
++
++float BeingActionPredictor::getAttackProbability(const Being *being)
++{
++    if (!mReady || being == nullptr)
++        return 0.0F;
++
++    const int id = static_cast<int>(being->getId());
++    auto it = mHistory.find(id);
++    if (it == mHistory.end() || !it->second.hasHistory)
++        return 0.0F;  // sem historico suficiente ainda (equivalente ao "drop first row" do build_dataset.py)
++
++    History &h = it->second;
++    const double t = nowSeconds();
++
++    if (h.lastInferenceTime > 0.0 && (t - h.lastInferenceTime) < INFERENCE_THROTTLE_S)
++        return h.cachedProb;
++
++    const int x = being->getTileX();
++    const int y = being->getTileY();
++    const int hp = being->getHP();
++    const int maxHp = being->getMaxHP();
++
++    double velocityX = 0.0;
++    double velocityY = 0.0;
++    if (h.lastPosTime > 0.0)
++    {
++        const double dt = std::max(t - h.lastPosTime, MIN_DT_S);
++        velocityX = std::clamp((x - h.lastX) / dt, -MAX_SPEED, MAX_SPEED);
++        velocityY = std::clamp((y - h.lastY) / dt, -MAX_SPEED, MAX_SPEED);
++    }
++    const double speed = std::hypot(velocityX, velocityY);
++
++    const double timeSinceLastAction = (h.lastActionTime > 0.0) ? (t - h.lastActionTime) : NO_HISTORY_SENTINEL;
++    const double timeSinceLastHurt = (h.lastHurtTime > 0.0) ? (t - h.lastHurtTime) : NO_HISTORY_SENTINEL;
++
++    // SO features que o CLIENTE consegue observar de um jogador remoto (sem
++    // hp/maxHp/dead: o servidor nao envia). Ordem EXATA de
++    // export_onnx.py::ALL_FEATURES -- nao reordenar sem atualizar os dois lados.
++    std::array<float, NUM_FEATURES> features = {
++        static_cast<float>(x),
++        static_cast<float>(y),
++        static_cast<float>(velocityX),
++        static_cast<float>(velocityY),
++        static_cast<float>(speed),
++        static_cast<float>(timeSinceLastAction),
++        static_cast<float>(timeSinceLastHurt),
++        static_cast<float>(h.lastDamage),
++        h.prevAttack ? 1.0F : 0.0F,
++    };
++
++    h.lastX = x;
++    h.lastY = y;
++    h.lastPosTime = t;
++
++    try
++    {
++        const std::array<int64_t, 2> inputShape = {1, NUM_FEATURES};
++        Ort::Value inputTensor = Ort::Value::CreateTensor<float>(
++            mImpl->memoryInfo, features.data(), features.size(), inputShape.data(), inputShape.size());
++
++        const char *inputNames[] = {"input"};
++        const char *outputNames[] = {"probabilities"};  // ver nota no topo do arquivo sobre o output "label"
++
++        auto outputTensors = mImpl->session->Run(
++            Ort::RunOptions{nullptr}, inputNames, &inputTensor, 1, outputNames, 1);
++
++        const float *probs = outputTensors[0].GetTensorData<float>();
++        h.cachedProb = probs[0];  // P(attack) -- classes_ = ['attack', 'move'], indice 0 = attack
++        static const bool debugOn = std::getenv("TCC_PREDICTOR_DEBUG") != nullptr;
++        if (debugOn)
++        {
++            std::fprintf(stderr,
++                "[predictor-debug] id=%d x=%d y=%d hp=%d maxhp=%d vel=(%.1f,%.1f) dt_acao=%.2f dt_dano=%.2f prevAtk=%d p_attack=%.3f\n",
++                id, x, y, hp, maxHp, velocityX, velocityY, timeSinceLastAction, timeSinceLastHurt,
++                h.prevAttack ? 1 : 0, static_cast<double>(h.cachedProb));
++        }
++        h.lastInferenceTime = t;
++        logRow("infer", being, h.cachedProb, -1.0F, features.data());
++        return h.cachedProb;
++    }
++    catch (const Ort::Exception &e)
++    {
++        static bool logged = false;
++        if (!logged)
++        {
++            logged = true;
++            std::fprintf(stderr, "[predictor] falha na inferencia (so o 1o erro e logado): %s\n", e.what());
++        }
++        return 0.0F;
++    }
++}
++
++bool BeingActionPredictor::checkAndConsumeTelegraph(const Being *being, const float threshold)
++{
++    // "sem previsao disponivel" (modelo desligado / sem historico) NAO e o
++    // mesmo que "previsao = 0": getAttackProbability devolve 0 nos dois
++    // casos, entao sem essa guarda um limiar <= 0 dispararia mesmo sem
++    // modelo. (Bug achado pelo teste com modelo inexistente.)
++    if (!mReady || being == nullptr)
++        return false;
++
++    auto it = mHistory.find(static_cast<int>(being->getId()));
++    if (it == mHistory.end() || !it->second.hasHistory)
++        return false;
++    History &h = it->second;
++
++    const float p = getAttackProbability(being);
++
++    const float limit = envThreshold() > 0.0F ? envThreshold() : threshold;
++
++    if (p >= limit)
++    {
++        if (h.telegraphActive)
++            return false;  // ja disparou nesta "subida" -- espera cair abaixo do limiar antes de rearmar
++        h.telegraphActive = true;
++        std::fprintf(stderr, "[predictor] telegraph id=%d p=%.2f\n",
++                     static_cast<int>(being->getId()), static_cast<double>(p));
++        logRow("telegraph", being, p, limit, nullptr);
++        return true;
++    }
++
++    h.telegraphActive = false;  // abaixo do limiar: rearma pro proximo cruzamento
++    return false;
++}
+diff --git a/src/ml/beingactionpredictor.h b/src/ml/beingactionpredictor.h
+new file mode 100644
+index 0000000..75b4ada
+--- /dev/null
++++ b/src/ml/beingactionpredictor.h
+@@ -0,0 +1,132 @@
++// beingactionpredictor.h
++// ---------------------------------------------------------------------------
++// Fase 8: usa o model.onnx (treinado no repo client-side-player-prediction,
++// Fase 5-7) pra estimar a probabilidade de uma Being REMOTA (nao o
++// jogador local -- esse ja tem client-side prediction otimista de verdade,
++// ver localplayer.cpp) atacar em seguida, ANTES do pacote de dano real
++// confirmar isso. Usado so pra disparar uma pista visual antecipada
++// (telegraph) -- NUNCA aplica dano nem altera qualquer estado de jogo:
++// a autoridade continua 100% do servidor, isso e cosmetico.
++//
++// PIMPL de proposito: esconde os tipos do ONNX Runtime (Ort::Env,
++// Ort::Session etc.) daqui, pra nao vazar o include/dependencia de
++// onnxruntime pra todo arquivo que inclua este header.
++//
++// AVISO HONESTO: escrevi isto lendo being.h/being.cpp/beingid.h/
++// actorsprite.h diretamente (mesmo rigor do resto do projeto), mas NAO
++// consegui compilar contra o build de verdade do ManaVerse -- e um
++// cliente grafico grande (SDL/OpenGL, 720 arquivos .cpp), inviavel de
++// compilar no sandbox no tempo disponivel (diferente do tmwa, que
++// compilei de verdade). Trate isto com mais cautela que o resto do
++// projeto: teste local antes de confiar.
++
++#ifndef ML_BEINGACTIONPREDICTOR_H
++#define ML_BEINGACTIONPREDICTOR_H
++
++#include <memory>
++#include <string>
++#include <unordered_map>
++
++class Being;
++
++class BeingActionPredictor final
++{
++    public:
++        static BeingActionPredictor &instance();
++
++        BeingActionPredictor(const BeingActionPredictor &) = delete;
++        BeingActionPredictor &operator=(const BeingActionPredictor &) = delete;
++
++        // chamar uma vez no boot do cliente (ex: perto de onde outros
++        // sistemas graficos/config sao inicializados). modelPath = caminho
++        // pro model.onnx (ver export_onnx.py). Se falhar (arquivo nao
++        // existe, ONNX Runtime nao disponivel etc.), fica desligado e
++        // getAttackProbability sempre retorna 0 -- nunca quebra o cliente
++        // por causa disso.
++        void init(const std::string &modelPath);
++
++        // --- hooks: chamar destes pontos exatos (ver comentarios) ---
++
++        // Being::setDestination(x, y), ANTES de atualizar mX/mY (ou
++        // guarde a posicao atual antes de chamar) -- registra que essa
++        // being comandou um movimento agora.
++        void onBeingMove(const Being *being);
++
++        // Being::handleAttack(victim, damage, attackId) -- "being" aqui e
++        // o ATACANTE (this dentro de handleAttack), nao a vitima.
++        void onBeingAttack(const Being *being);
++
++        // Being::takeDamage(attacker, damage, ...) -- "being" aqui e a
++        // VITIMA (this dentro de takeDamage).
++        void onBeingHurt(const Being *being, int damage);
++
++        // chamar periodicamente por being visivel (ex: dentro de
++        // Being::logic(), joga throttling ali -- nao chamar toda frame
++        // pra toda being, o overhead de inferencia nao compensa nesse
++        // ritmo). Retorna P(proxima acao = ataque) em [0,1], ou 0 se o
++        // modelo nao carregou ou a being nao tem historico suficiente
++        // ainda (precisa de pelo menos 1 acao anterior registrada).
++        float getAttackProbability(const Being *being);
++
++        // chamar em Being::logic(), 1x por being por frame -- encapsula o
++        // throttle de inferencia E a logica de "disparar so uma vez por
++        // borda de subida". Retorna true exatamente no frame em que a
++        // probabilidade cruza `threshold` (default 0.7) vindo de baixo --
++        // use o retorno pra disparar o efeito visual (ver FASE8_INTEGRACAO.md
++        // pra qual effectManager->trigger(...) usar). Nao dispara de novo
++        // ate a probabilidade cair abaixo do limiar e subir outra vez.
++        bool checkAndConsumeTelegraph(const Being *being, float threshold = 0.7F);
++
++        // limpa o historico de uma being (chamar quando ela sai de
++        // alcance/e destruida, pra nao vazar memoria indefinidamente).
++        void forget(const Being *being);
++
++        // LOG DE AVALIACAO EM JOGO: com TCC_PREDICTOR_LOG=<arquivo.csv>, init()
++        // abre esse CSV e grava 1 linha por inferencia ("infer", com as 9
++        // features e P(attack)), por telegraph disparado ("telegraph", com o
++        // limiar) e por acao/dano observado pelo cliente ("move", "attack",
++        // "hurt"). wall_time e epoch em segundos (mesmo relogio do
++        // bridge_recv_time da telemetria) e name e o nome do personagem, pra
++        // cruzar com player_events depois (app/pipeline/evaluate_ingame.py).
++
++    private:
++        BeingActionPredictor();
++        ~BeingActionPredictor();
++
++        struct History
++        {
++            int lastX = 0;
++            int lastY = 0;
++            double lastPosTime = -1.0;
++            double lastActionTime = -1.0;
++            double lastHurtTime = -1.0;
++            int lastDamage = 0;
++            bool prevAttack = false;   // ultima acao foi ataque? (senao, foi move)
++            bool hasHistory = false;   // ja teve pelo menos 1 acao registrada?
++
++            // throttle: nao roda inferencia ONNX toda chamada (ver
++            // getAttackProbability) -- cacheia por INFERENCE_THROTTLE_S
++            double lastInferenceTime = -1.0;
++            float cachedProb = 0.0F;
++
++            // latch do telegraph visual: fica true enquanto a prob estiver
++            // acima do limiar, pra so disparar UMA VEZ na borda de subida
++            // (ver checkAndConsumeTelegraph) -- sem isso, dispararia todo
++            // frame enquanto a previsao continuar "quente".
++            bool telegraphActive = false;
++        };
++
++        History &historyFor(const Being *being);
++        static double nowSeconds();
++        // features = as 9 do modelo (NaN = nao se aplica, sai vazio no CSV);
++        // threshold < 0 = sem limiar nessa linha
++        void logRow(const char *event, const Being *being, float p, float threshold,
++                    const float *features);
++
++        struct Impl;                  // esconde Ort::Env/Ort::Session daqui
++        std::unique_ptr<Impl> mImpl;
++        std::unordered_map<int, History> mHistory;
++        bool mReady = false;
++};
++
++#endif  // ML_BEINGACTIONPREDICTOR_H
+diff --git a/src/progs/manaverse/client.cpp b/src/progs/manaverse/client.cpp
+index b939fa2..bc7dc3d 100644
+--- a/src/progs/manaverse/client.cpp
++++ b/src/progs/manaverse/client.cpp
+@@ -41,6 +41,8 @@
+ #include "being/playerinfo.h"
+ #include "being/playerrelations.h"
+ 
++#include "ml/beingactionpredictor.h"
++
+ #include "const/net/net.h"
+ 
+ #include "enums/being/attributesstrings.h"
+@@ -538,6 +540,14 @@ void Client::gameInit()
+ 
+     PlayerInfo::init();
+ 
++    // Fase 8: carrega o model.onnx (opcional -- se o arquivo nao existir,
++    // BeingActionPredictor fica desligado e getAttackProbability sempre
++    // retorna 0, sem erro nem crash). Espera-se que o arquivo seja
++    // colocado manualmente em localDataDir por enquanto; nenhum
++    // mecanismo de download/atualizacao automatica foi implementado.
++    BeingActionPredictor::instance().init(
++        pathJoin(settings.localDataDir, "model.onnx"));
++
+ #ifdef ANDROID
+ #ifndef USE_SDL2
+     WindowManager::updateScreenKeyboard(SDL_GetScreenKeyboardHeight(nullptr));

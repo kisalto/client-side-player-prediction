@@ -21,6 +21,21 @@ MANAVERSE_DIR="$REPO_ROOT/manaverse-mirror"
 log() { echo "[setup] $*"; }
 err() { echo "[setup] ERRO: $*" >&2; }
 
+# ensure_clone <url> <dir> <nome>
+# Clona se a pasta ainda nao for um repo git. A pasta vem do GitHub com um
+# .gitkeep, e o git clone recusa pasta nao vazia, por isso o rm.
+ensure_clone() {
+    local url="$1" dir="$2" name="$3"
+    if [ -d "$dir/.git" ]; then
+        log "$name ja clonado -- pulando clone."
+        return 0
+    fi
+    rm -f "$dir/.gitkeep"
+    rmdir "$dir" 2>/dev/null || true
+    log "clonando $name de $url ..."
+    git clone "$url" "$dir"
+}
+
 check_is_repo() {
     local dir="$1"
     local name="$2"
@@ -35,7 +50,7 @@ check_is_repo() {
 # ---------------------------------------------------------------------------
 setup_tmwa() {
     log "== TMWA =="
-    check_is_repo "$TMWA_DIR" "TMWA" || return 1
+    ensure_clone "https://github.com/themanaworld/tmwa.git" "$TMWA_DIR" "TMWA" || return 1
 
     mkdir -p "$TMWA_DIR/src/map"
     cp "$SCRIPT_DIR/tmwa/telemetry.hpp" "$SCRIPT_DIR/tmwa/telemetry.cpp" "$TMWA_DIR/src/map/"
@@ -54,7 +69,7 @@ setup_tmwa() {
 # ---------------------------------------------------------------------------
 setup_manaverse() {
     log "== manaverse-mirror =="
-    check_is_repo "$MANAVERSE_DIR" "manaverse-mirror" || return 1
+    ensure_clone "https://git.themanaworld.org/mana/verse.git" "$MANAVERSE_DIR" "manaverse" || return 1
 
     # .h/.cpp sempre sobrescritos (fonte da verdade = app/manaverse/)
     mkdir -p "$MANAVERSE_DIR/src/ml"

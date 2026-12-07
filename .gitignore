@@ -26,3 +26,9 @@ data/synthetic/*
 
 # OS
 .DS_Store
+
+# TMWA
+TMWA/*
+!TMWA/.gitkeep
+manaverse-mirror/*
+!manaverse-mirror/.gitkeep
