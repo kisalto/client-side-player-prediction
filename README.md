@@ -40,17 +40,7 @@ validado contra ele -- aplicar num fork que já tem outras mudanças
 pessoais pode gerar conflito. Se você quiser continuar usando seu fork
 pessoal diretamente, veja a nota em `app/tmwa/README.md`.
 
-### 3. Clonar o ManaVerse (cliente) dentro de `manaverse-mirror/`
-
-```bash
-git clone https://github.com/kisalto/manaverse-mirror.git manaverse-mirror
-```
-
-(Esse já é o seu próprio fork/mirror e já tem os hooks da primeira
-versão commitados -- o passo 4 detecta isso e aplica só o que falta: o
-telegraph em `Being::logic()` e o `init()` do modelo no boot.)
-
-### 4. Copiar e aplicar os arquivos de integração
+### 3. Copiar e aplicar os arquivos de integração
 
 ```bash
 bash app/setup.sh
@@ -67,7 +57,7 @@ Esse script:
 
 É seguro rodar mais de uma vez (idempotente).
 
-### 5. Compilar e rodar o pipeline
+### 4. Compilar e rodar o pipeline
 
 A partir daqui, siga:
 - `app/tmwa/README.md` -- compilar o servidor com telemetria

@@ -6,8 +6,7 @@
 # app/), e aplica os patches correspondentes.
 #
 # Pre-requisito: TMWA/ e manaverse-mirror/ ja devem ser clones git validos
-# (ver README.md na raiz do repo pros comandos de clone). Este script NAO
-# clona nada sozinho -- so copia+aplica.
+# (ver README.md na raiz do repo pros comandos de clone).
 #
 # Uso (a partir da raiz do repo):
 #   bash app/setup.sh
@@ -33,7 +32,12 @@ ensure_clone() {
     rm -f "$dir/.gitkeep"
     rmdir "$dir" 2>/dev/null || true
     log "clonando $name de $url ..."
-    git clone "$url" "$dir"
+    if ! git clone "$url" "$dir"; then
+        mkdir -p "$dir" && touch "$dir/.gitkeep"
+        err "falha ao clonar $name de $url."
+        return 1
+    fi
+    touch "$dir/.gitkeep"
 }
 
 check_is_repo() {
@@ -59,7 +63,10 @@ setup_tmwa() {
     if grep -q "telemetry_log_move_cmd" "$TMWA_DIR/src/map/pc.cpp" 2>/dev/null; then
         log "pc.cpp ja parece ter os hooks de telemetria -- pulando git apply (evita erro de patch duplicado)."
     else
-        ( cd "$TMWA_DIR" && git apply --check "$SCRIPT_DIR/tmwa/pc.cpp.patch" && git apply "$SCRIPT_DIR/tmwa/pc.cpp.patch" )
+        if ! ( cd "$TMWA_DIR" && git apply --check "$SCRIPT_DIR/tmwa/pc.cpp.patch" && git apply "$SCRIPT_DIR/tmwa/pc.cpp.patch" ); then
+            err "pc.cpp.patch NAO aplicou (conflito com o TMWA clonado?)."
+            return 1
+        fi
         log "pc.cpp.patch aplicado."
     fi
 }
@@ -79,10 +86,10 @@ setup_manaverse() {
     # Cada patch tem um marcador proprio -- assim funciona tanto num ManaVerse
     # "limpo" (aplica os 4, em ordem) quanto no seu manaverse-mirror, que ja
     # tem os hooks da v1 commitados (so aplica o que falta).
-    apply_if_missing "$MANAVERSE_DIR" "src/being/being.cpp"          "onBeingMove"               "being.cpp.patch"          "hooks de movimento/dano/ataque"
-    apply_if_missing "$MANAVERSE_DIR" "src/Makefile.am"              "ml/beingactionpredictor"   "Makefile.am.patch"        "registro dos arquivos novos"
-    apply_if_missing "$MANAVERSE_DIR" "src/being/being.cpp"          "checkAndConsumeTelegraph"  "being-telegraph.patch"    "telegraph em Being::logic()"
-    apply_if_missing "$MANAVERSE_DIR" "src/progs/manaverse/client.cpp" "BeingActionPredictor"    "client.cpp.patch"         "init() do modelo no boot"
+    apply_if_missing "$MANAVERSE_DIR" "src/being/being.cpp"          "onBeingMove"               "being.cpp.patch"          "hooks de movimento/dano/ataque" || return 1
+    apply_if_missing "$MANAVERSE_DIR" "src/Makefile.am"              "ml/beingactionpredictor"   "Makefile.am.patch"        "registro dos arquivos novos" || return 1
+    apply_if_missing "$MANAVERSE_DIR" "src/being/being.cpp"          "checkAndConsumeTelegraph"  "being-telegraph.patch"    "telegraph em Being::logic()" || return 1
+    apply_if_missing "$MANAVERSE_DIR" "src/progs/manaverse/client.cpp" "BeingActionPredictor"    "client.cpp.patch"         "init() do modelo no boot" || return 1
 }
 
 # apply_if_missing <repo> <arquivo-relativo> <marcador> <patch> <descricao>
@@ -91,7 +98,10 @@ apply_if_missing() {
     if grep -q "$marker" "$repo/$file" 2>/dev/null; then
         log "$desc: ja aplicado em $file -- pulando $patch."
     else
-        ( cd "$repo" && git apply --check "$SCRIPT_DIR/manaverse/$patch" && git apply "$SCRIPT_DIR/manaverse/$patch" )
+        if ! ( cd "$repo" && git apply --check "$SCRIPT_DIR/manaverse/$patch" && git apply "$SCRIPT_DIR/manaverse/$patch" ); then
+            err "$desc: $patch NAO aplicou (conflito com o ManaVerse clonado?)."
+            return 1
+        fi
         log "$desc: $patch aplicado."
     fi
 }
