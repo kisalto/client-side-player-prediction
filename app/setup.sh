@@ -5,9 +5,6 @@
 # dentro dos clones de TMWA/ e manaverse-mirror/ (na raiz do repo, irmaos de
 # app/), e aplica os patches correspondentes.
 #
-# Pre-requisito: TMWA/ e manaverse-mirror/ ja devem ser clones git validos
-# (ver README.md na raiz do repo pros comandos de clone).
-#
 # Uso (a partir da raiz do repo):
 #   bash app/setup.sh
 set -euo pipefail
@@ -38,15 +35,6 @@ ensure_clone() {
         return 1
     fi
     touch "$dir/.gitkeep"
-}
-
-check_is_repo() {
-    local dir="$1"
-    local name="$2"
-    if [ ! -d "$dir/.git" ]; then
-        err "$name ($dir) nao parece um clone git valido -- rode o clone primeiro (ver README.md)."
-        return 1
-    fi
 }
 
 # ---------------------------------------------------------------------------

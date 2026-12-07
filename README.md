@@ -28,19 +28,7 @@ git clone https://github.com/kisalto/client-side-player-prediction.git
 cd client-side-player-prediction
 ```
 
-### 2. Clonar o TMWA (servidor) dentro de `TMWA/`
-
-```bash
-git clone https://github.com/themanaworld/tmwa.git TMWA
-```
-
-Usamos o **upstream** oficial aqui (não o fork pessoal
-`kisalto/tmwa`), porque o patch em `app/tmwa/pc.cpp.patch` foi gerado e
-validado contra ele -- aplicar num fork que já tem outras mudanças
-pessoais pode gerar conflito. Se você quiser continuar usando seu fork
-pessoal diretamente, veja a nota em `app/tmwa/README.md`.
-
-### 3. Copiar e aplicar os arquivos de integração
+### 2. Copiar, clonar e aplicar os arquivos de integração
 
 ```bash
 bash app/setup.sh
@@ -57,7 +45,13 @@ Esse script:
 
 É seguro rodar mais de uma vez (idempotente).
 
-### 4. Compilar e rodar o pipeline
+Usamos o **upstream** oficial aqui (não o fork pessoal
+`kisalto/tmwa`), porque o patch em `app/tmwa/pc.cpp.patch` foi gerado e
+validado contra ele -- aplicar num fork que já tem outras mudanças
+pessoais pode gerar conflito. Se você quiser continuar usando seu fork
+pessoal diretamente, veja a nota em `app/tmwa/README.md`.
+
+### 3. Compilar e rodar o pipeline
 
 A partir daqui, siga:
 - `app/tmwa/README.md` -- compilar o servidor com telemetria

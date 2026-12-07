@@ -4,7 +4,7 @@ Pipeline de telemetria, dataset e Machine Learning para previsão de ações
 do jogador (client-side prediction) aplicado ao
 [tmwa](https://github.com/kisalto/tmwa) (fork pessoal do servidor do
 [TheManaWorld](https://github.com/themanaworld/tmwa)) e ao
-[ManaVerse](https://github.com/kisalto/manaverse-mirror) (cliente).
+[ManaVerse](https://git.themanaworld.org/mana/verse) (cliente).
 
 Este repositório é separado dos forks do jogo de propósito: `tmwa` e
 `manaverse-mirror` são GPL-2.0+ e só recebem a instrumentação mínima (ver
